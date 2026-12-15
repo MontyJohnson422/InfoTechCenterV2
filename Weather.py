@@ -15,6 +15,405 @@ import platform
 import socket
 from datetime import datetime
 
+class WeatherScreen:
+    def __init__(self, parent, root, palette, city="Richland, Michigan"):
+        self.parent = parent
+        self.root = root
+        self.palette = palette
+        self.city = city
+        self.images = []  # Keep Tk PhotoImage references alive.
+        self.current_data = None
+        self.radar_zoom = 7
+        self.radar_pan_x = 0
+        self.radar_pan_y = 0
+        self.radar_shift_x = 0
+        self.radar_shift_y = 0
+        self.radar_tiles = []
+        self.radar_timestamp = None
+        self.radar_drag_last = None
+        self._build()
+        self.refresh()
+
+    def c(self, key):
+        return self.palette()[key]
+
+    def label(self, parent, text, size=11, color=None, weight="normal", **kwargs):
+        return tk.Label(parent, text=text, font=("Segoe UI", size, weight),
+                        fg=color or self.c("white"), bg=parent.cget("bg"), **kwargs)
+
+    def button(self, parent, text, command, active=False):
+        return tk.Button(parent, text=text, command=command,
+                         font=("Segoe UI", 10, "bold"),
+                         fg=self.c("bg") if active else self.c("white"),
+                         bg=self.c("accent") if active else self.c("panel2"),
+                         activebackground=self.c("accent"), relief="flat",
+                         bd=0, padx=16, pady=9, cursor="hand2")
+
+    def _build(self):
+        # Vertically scrollable weather page.
+        outer = tk.Frame(self.parent, bg=self.c("bg"))
+        outer.pack(fill="both", expand=True)
+        self.page_canvas = tk.Canvas(outer, bg=self.c("bg"), highlightthickness=0, bd=0)
+        page_scroll = tk.Scrollbar(outer, orient="vertical", command=self.page_canvas.yview)
+        self.page_canvas.configure(yscrollcommand=page_scroll.set)
+        page_scroll.pack(side="right", fill="y")
+        self.page_canvas.pack(side="left", fill="both", expand=True)
+        self.parent = tk.Frame(self.page_canvas, bg=self.c("bg"))
+        self.page_window = self.page_canvas.create_window((0, 0), window=self.parent, anchor="nw")
+        self.parent.bind("<Configure>", lambda event: self.page_canvas.configure(
+            scrollregion=self.page_canvas.bbox("all")))
+        self.page_canvas.bind("<Configure>", lambda event: self.page_canvas.itemconfigure(
+            self.page_window, width=event.width))
+        outer.bind("<Enter>", self._enable_page_wheel)
+        outer.bind("<Leave>", self._disable_page_wheel)
+        self.page_canvas.bind("<Enter>", self._enable_page_wheel)
+        self.page_canvas.bind("<Leave>", self._disable_page_wheel)
+        self.label(self.parent, "Weather center", 27, weight="bold").pack(
+            anchor="w", pady=(10, 2))
+        self.label(self.parent, "Live conditions, forecasts, and precipitation radar.",
+                   11, self.c("muted")).pack(anchor="w", pady=(0, 14))
+
+        tabs = tk.Frame(self.parent, bg=self.c("bg"))
+        tabs.pack(fill="x", pady=(0, 12))
+        self.conditions_tab = self.button(tabs, "CURRENT WEATHER", self.show_conditions, True)
+        self.conditions_tab.pack(side="left", padx=(0, 8))
+        self.map_tab = self.button(tabs, "PRECIPITATION MAP", self.show_map)
+        self.map_tab.pack(side="left")
+        self.status = self.label(self.parent, "Loading weather…", 9, self.c("muted"))
+        self.status.pack(anchor="w", pady=(0, 8))
+        self.view = tk.Frame(self.parent, bg=self.c("bg"))
+        self.view.pack(fill="both", expand=True)
+        self.show_conditions()
+
+    def _enable_page_wheel(self, event=None):
+        self.root.bind_all("<MouseWheel>", self._page_mousewheel)
+        self.root.bind_all("<Button-4>", self._page_mousewheel_linux)
+        self.root.bind_all("<Button-5>", self._page_mousewheel_linux)
+
+    def _disable_page_wheel(self, event=None):
+        self.root.unbind_all("<MouseWheel>")
+        self.root.unbind_all("<Button-4>")
+        self.root.unbind_all("<Button-5>")
+
+    def _page_mousewheel(self, event):
+        widget = event.widget
+        while widget is not None:
+            if getattr(self, "map_canvas", None) is widget:
+                return "break"
+            widget = getattr(widget, "master", None)
+        self.page_canvas.yview_scroll(int(-event.delta / 120), "units")
+        return "break"
+
+    def _page_mousewheel_linux(self, event):
+        widget = event.widget
+        while widget is not None:
+            if getattr(self, "map_canvas", None) is widget:
+                return "break"
+            widget = getattr(widget, "master", None)
+        self.page_canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
+        return "break"
+
+    def _set_tab_styles(self, active):
+        for name, widget in (("conditions", self.conditions_tab), ("map", self.map_tab)):
+            widget.configure(bg=self.c("accent") if name == active else self.c("panel2"),
+                             fg=self.c("bg") if name == active else self.c("white"))
+
+    def _clear_view(self):
+        for child in self.view.winfo_children():
+            child.destroy()
+
+    def show_conditions(self):
+        self._set_tab_styles("conditions")
+        self._clear_view()
+        card = tk.Frame(self.view, bg=self.c("panel"))
+        card.pack(fill="x", pady=(0, 12))
+        self.location_label = self.label(card, self.city.upper(), 10, self.c("muted"), "bold")
+        self.location_label.pack(anchor="w", padx=22, pady=(18, 4))
+        self.temperature = self.label(card, "--°", 48, weight="bold")
+        self.temperature.pack(anchor="w", padx=22)
+        self.description = self.label(card, "Waiting for weather data", 14, weight="bold")
+        self.description.pack(anchor="w", padx=22, pady=(0, 5))
+        self.details = self.label(card, "Feels like --°   •   Humidity --%   •   Wind -- mph",
+                                  10, self.c("muted"))
+        self.details.pack(anchor="w", padx=22, pady=(0, 18))
+
+        forecast = tk.Frame(self.view, bg=self.c("panel"))
+        forecast.pack(fill="both", expand=True)
+        self.label(forecast, "5-DAY FORECAST", 10, self.c("muted"), "bold").pack(
+            anchor="w", padx=18, pady=(16, 10))
+        self.forecast = tk.Frame(forecast, bg=self.c("panel"))
+        self.forecast.pack(fill="x", padx=12, pady=(0, 14))
+        self.label(forecast, "NEXT 8 HOURS", 10, self.c("muted"), "bold").pack(
+            anchor="w", padx=18, pady=(6, 8))
+        self.hourly = tk.Frame(forecast, bg=self.c("panel"))
+        self.hourly.pack(fill="x", padx=12, pady=(0, 14))
+        actions = tk.Frame(self.view, bg=self.c("bg"))
+        actions.pack(fill="x", pady=10)
+        self.city_entry = tk.Entry(actions, font=("Segoe UI", 10), bg=self.c("panel2"),
+                                   fg=self.c("white"), insertbackground=self.c("white"),
+                                   relief="flat", width=26)
+        self.city_entry.insert(0, self.city)
+        self.city_entry.pack(side="left", ipady=7, padx=(0, 8))
+        self.button(actions, "Set location", self.refresh, True).pack(side="left")
+        self.button(actions, "Refresh", self.refresh).pack(side="left", padx=8)
+        if self.current_data:
+            self._render_conditions(self.current_data)
+
+    def show_map(self):
+        self._set_tab_styles("map")
+        self._clear_view()
+        heading = tk.Frame(self.view, bg=self.c("bg"))
+        heading.pack(fill="x", pady=(0, 8))
+        self.label(heading, "LIVE PRECIPITATION RADAR", 11, self.c("accent"), "bold").pack(side="left")
+        controls = tk.Frame(heading, bg=self.c("bg"))
+        controls.pack(side="right")
+        self.button(controls, "+", lambda: self.change_radar_zoom(1)).pack(side="left", padx=2)
+        self.button(controls, "−", lambda: self.change_radar_zoom(-1)).pack(side="left", padx=2)
+        self.button(controls, "Reset", self.reset_radar_view).pack(side="left", padx=2)
+        self.button(controls, "Refresh", self.load_radar).pack(side="left", padx=2)
+        self.label(self.view,
+                   "Drag to pan • Scroll to zoom • Use the + / − controls. Map tiles and radar require an internet connection.",
+                   9, self.c("muted"), wraplength=850, justify="left").pack(anchor="w", pady=(0, 8))
+        self.map_status = self.label(self.view, "Loading radar map…", 9, self.c("muted"))
+        self.map_status.pack(anchor="w", pady=(0, 6))
+        self.map_canvas = tk.Canvas(self.view, bg="#14243A", highlightthickness=0,
+                                    cursor="hand2", height=520)
+        self.map_canvas.pack(fill="both", expand=True, pady=(0, 18))
+        self.map_canvas.bind("<ButtonPress-1>", self.start_radar_drag)
+        self.map_canvas.bind("<B1-Motion>", self.move_radar_drag)
+        self.map_canvas.bind("<ButtonRelease-1>", self.end_radar_drag)
+        self.map_canvas.bind("<MouseWheel>", self.radar_mousewheel)
+        self.map_canvas.bind("<Button-4>", lambda event: self.change_radar_zoom(1))
+        self.map_canvas.bind("<Button-5>", lambda event: self.change_radar_zoom(-1))
+        self.load_radar()
+
+    def start_radar_drag(self, event):
+        self.radar_drag_last = (event.x, event.y)
+        self.map_canvas.configure(cursor="fleur")
+
+    def move_radar_drag(self, event):
+        if self.radar_drag_last is None:
+            return
+        self.radar_pan_x += event.x - self.radar_drag_last[0]
+        self.radar_pan_y += event.y - self.radar_drag_last[1]
+        self.radar_drag_last = (event.x, event.y)
+        while self.radar_pan_x > 256:
+            self.radar_shift_x -= 1
+            self.radar_pan_x -= 256
+            self.load_radar()
+        while self.radar_pan_x < -256:
+            self.radar_shift_x += 1
+            self.radar_pan_x += 256
+            self.load_radar()
+        while self.radar_pan_y > 256:
+            self.radar_shift_y -= 1
+            self.radar_pan_y -= 256
+            self.load_radar()
+        while self.radar_pan_y < -256:
+            self.radar_shift_y += 1
+            self.radar_pan_y += 256
+            self.load_radar()
+        if self.radar_tiles:
+            self._draw_radar(self.radar_tiles, self.radar_zoom, self.radar_timestamp)
+
+    def end_radar_drag(self, event=None):
+        self.radar_drag_last = None
+        if hasattr(self, "map_canvas") and self.map_canvas.winfo_exists():
+            self.map_canvas.configure(cursor="hand2")
+
+    def radar_mousewheel(self, event):
+        self.change_radar_zoom(1 if event.delta > 0 else -1)
+        return "break"
+
+    def change_radar_zoom(self, amount):
+        new_zoom = max(5, min(12, self.radar_zoom + amount))
+        if new_zoom != self.radar_zoom:
+            self.radar_zoom = new_zoom
+            self.radar_pan_x = self.radar_pan_y = 0
+            self.radar_shift_x = self.radar_shift_y = 0
+            self.load_radar()
+
+    def reset_radar_view(self):
+        self.radar_zoom = 7
+        self.radar_pan_x = self.radar_pan_y = 0
+        self.radar_shift_x = self.radar_shift_y = 0
+        self.load_radar()
+
+    def refresh(self):
+        if hasattr(self, "city_entry") and self.city_entry.winfo_exists():
+            self.city = self.city_entry.get().strip() or self.city
+        self.status.configure(text=f"Updating weather for {self.city}…")
+        threading.Thread(target=self._fetch_weather, daemon=True).start()
+
+    def _fetch_weather(self):
+        try:
+            q = urllib.parse.urlencode({"name": self.city, "count": 1})
+            geo_url = "https://geocoding-api.open-meteo.com/v1/search?" + q
+            place = self._get_json(geo_url).get("results", [])[0]
+            lat, lon = place["latitude"], place["longitude"]
+            params = urllib.parse.urlencode({
+                "latitude": lat, "longitude": lon,
+                "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
+                "hourly": "temperature_2m,weather_code,precipitation_probability",
+                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+                "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
+                "timezone": "auto", "forecast_days": 5
+            })
+            data = self._get_json("https://api.open-meteo.com/v1/forecast?" + params)
+            data["place_name"] = place.get("name", self.city)
+            data["region"] = place.get("admin1", "")
+            data["latitude"], data["longitude"] = lat, lon
+            self.root.after(0, lambda d=data: self._weather_ready(d))
+        except Exception as exc:
+            msg = str(exc)
+            self.root.after(0, lambda: self.status.configure(text="Weather unavailable: " + msg))
+
+    @staticmethod
+    def _get_json(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "AuroraDriveOS/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    @staticmethod
+    def _condition(code):
+        codes = {
+            0: ("Clear sky", "☀"), 1: ("Mostly clear", "🌤"), 2: ("Partly cloudy", "⛅"),
+            3: ("Overcast", "☁"), 45: ("Foggy", "☁"), 48: ("Foggy", "☁"),
+            51: ("Light drizzle", "🌦"), 53: ("Drizzle", "🌦"), 55: ("Heavy drizzle", "🌧"),
+            61: ("Light rain", "🌧"), 63: ("Rain", "🌧"), 65: ("Heavy rain", "🌧"),
+            71: ("Light snow", "❄"), 73: ("Snow", "❄"), 75: ("Heavy snow", "❄"),
+            80: ("Rain showers", "🌦"), 81: ("Showers", "🌧"), 82: ("Heavy showers", "🌧"),
+            95: ("Thunderstorm", "⛈")
+        }
+        return codes.get(code, ("Current conditions", "☁"))
+
+    def _weather_ready(self, data):
+        self.current_data = data
+        self.city = data["place_name"] + (", " + data["region"] if data["region"] else "")
+        self.status.configure(text=f'{self.city}  •  LIVE WEATHER')
+        if hasattr(self, "city_entry") and self.city_entry.winfo_exists():
+            self.city_entry.delete(0, "end")
+            self.city_entry.insert(0, self.city)
+        if self.conditions_tab.winfo_exists():
+            self._render_conditions(data)
+
+    def _render_conditions(self, data):
+        current = data["current"]
+        desc, icon = self._condition(current["weather_code"])
+        self.location_label.configure(text=self.city.upper() + "  " + icon)
+        self.temperature.configure(text=f'{round(current["temperature_2m"])}°')
+        self.description.configure(text=desc)
+        self.details.configure(text=(
+            f'Feels like {round(current["apparent_temperature"])}°   •   '
+            f'Humidity {current["relative_humidity_2m"]}%   •   '
+            f'Wind {round(current["wind_speed_10m"])} mph   •   '
+            f'Precipitation {current.get("precipitation", 0)} mm'
+        ))
+        for child in self.forecast.winfo_children():
+            child.destroy()
+        daily = data["daily"]
+        for i, stamp in enumerate(daily["time"]):
+            day = tk.Frame(self.forecast, bg=self.c("panel2"))
+            day.pack(side="left", fill="both", expand=True, padx=4)
+            day_name = datetime.strptime(stamp, "%Y-%m-%d").strftime("%a")
+            _, day_icon = self._condition(daily["weather_code"][i])
+            self.label(day, day_name, 9, self.c("muted")).pack(pady=(9, 3))
+            self.label(day, day_icon, 19, self.c("accent")).pack()
+            self.label(day, f'{round(daily["temperature_2m_max"][i])}° / {round(daily["temperature_2m_min"][i])}°',
+                       10, weight="bold").pack(pady=3)
+            self.label(day, f'{daily["precipitation_probability_max"][i]}% rain',
+                       8, self.c("muted")).pack(pady=(0, 9))
+        for child in self.hourly.winfo_children():
+            child.destroy()
+        times = data["hourly"]["time"]
+        now = datetime.fromisoformat(current["time"])
+        start = next((i for i, stamp in enumerate(times)
+                      if datetime.fromisoformat(stamp) >= now), 0)
+        for i in range(start, min(start + 8, len(times))):
+            item = tk.Frame(self.hourly, bg=self.c("panel2"))
+            item.pack(side="left", fill="both", expand=True, padx=2)
+            hour = datetime.fromisoformat(times[i]).strftime("%I %p").lstrip("0")
+            _, hour_icon = self._condition(data["hourly"]["weather_code"][i])
+            self.label(item, hour, 8, self.c("muted")).pack(pady=(7, 2))
+            self.label(item, hour_icon, 15, self.c("accent")).pack()
+            self.label(item, f'{round(data["hourly"]["temperature_2m"][i])}°',
+                       9, weight="bold").pack()
+            chance = data["hourly"]["precipitation_probability"][i]
+            self.label(item, f'{chance}% rain', 7, self.c("muted")).pack(pady=(1, 7))
+
+    @staticmethod
+    def _tile_xy(lat, lon, zoom):
+        n = 2 ** zoom
+        x = (lon + 180.0) / 360.0 * n
+        lat = max(-85.0511, min(85.0511, lat))
+        rad = math.radians(lat)
+        y = (1 - math.asinh(math.tan(rad)) / math.pi) / 2 * n
+        return x, y
+
+    def load_radar(self):
+        if not hasattr(self, "map_canvas") or not self.map_canvas.winfo_exists():
+            return
+        self.map_status.configure(text="Fetching precipitation radar tiles…")
+        threading.Thread(target=self._fetch_radar_tiles, daemon=True).start()
+
+    def _fetch_radar_tiles(self):
+        try:
+            meta = self._get_json("https://api.rainviewer.com/public/weather-maps.json")
+            frames = meta.get("radar", {}).get("past", [])
+            if not frames:
+                raise RuntimeError("No recent radar frames are available.")
+            frame = frames[-1]
+            host = meta.get("host", "https://tilecache.rainviewer.com")
+            path = frame["path"]
+            # Richland, Michigan; zoom and pan are user-controlled.
+            lat, lon, zoom = 42.376, -85.455, self.radar_zoom
+            cx, cy = self._tile_xy(lat, lon, zoom)
+            tx = round(cx) + self.radar_shift_x
+            ty = round(cy) + self.radar_shift_y
+            tiles = []
+            for y in range(ty - 1, ty + 2):
+                for x in range(tx - 1, tx + 2):
+                    base_url = f"https://tile.openstreetmap.org/{zoom}/{x}/{y}.png"
+                    radar_url = f"{host}{path}/256/{zoom}/{x}/{y}/2/1_1.png"
+                    base = self._get_bytes(base_url)
+                    radar = self._get_bytes(radar_url)
+                    tiles.append((x, y, base, radar))
+            self.root.after(0, lambda t=tiles, z=zoom, stamp=frame.get("time"): self._draw_radar(t, z, stamp))
+        except Exception as exc:
+            msg = str(exc)
+            self.root.after(0, lambda: self.map_status.configure(
+                text="Radar map unavailable: " + msg))
+
+    @staticmethod
+    def _get_bytes(url):
+        req = urllib.request.Request(url, headers={"User-Agent": "AuroraDriveOS/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return response.read()
+
+    def _draw_radar(self, tiles, zoom, timestamp):
+        if not hasattr(self, "map_canvas") or not self.map_canvas.winfo_exists():
+            return
+        self.radar_tiles = tiles
+        self.radar_timestamp = timestamp
+        self.map_canvas.delete("all")
+        self.images = []
+        center_x = self.map_canvas.winfo_width() // 2
+        center_y = self.map_canvas.winfo_height() // 2
+        center_tile_x, center_tile_y = tiles[4][0], tiles[4][1]
+        for x, y, base_raw, radar_raw in tiles:
+            bx = center_x + (x - center_tile_x) * 256 - 128 + self.radar_pan_x
+            by = center_y + (y - center_tile_y) * 256 - 128 + self.radar_pan_y
+            base = tk.PhotoImage(data=base64.b64encode(base_raw))
+            radar = tk.PhotoImage(data=base64.b64encode(radar_raw))
+            self.images.extend((base, radar))
+            self.map_canvas.create_image(bx, by, image=base, anchor="nw")
+            self.map_canvas.create_image(bx, by, image=radar, anchor="nw")
+        when = datetime.fromtimestamp(timestamp).strftime("%I:%M %p") if timestamp else "latest"
+        self.map_status.configure(
+            text=f"Radar frame: {when}  •  Zoom {zoom}  •  Centered on Richland, Michigan"
+        )
+
+
 # ============================================================
 # AURORA DRIVE OS - STANDARD LIBRARY ONLY
 # ============================================================
@@ -972,6 +1371,8 @@ def nav_to(page):
 
     if page == "HOME":
         draw_home()
+    elif page == "WEATHER":
+        draw_weather()
     elif page == "MUSIC":
         draw_music()
     elif page == "NAVIGATION":
@@ -1005,6 +1406,7 @@ def add_nav_item(name, symbol):
 
 
 add_nav_item("HOME", "⌂")
+add_nav_item("WEATHER", "☂")
 add_nav_item("NAVIGATION", "⌖")
 add_nav_item("MUSIC", "♫")
 add_nav_item("VEHICLE", "◈")
@@ -1056,151 +1458,18 @@ def draw_home():
         "Your drive, your music, your world.",
         12, MUTED, bg=BG
     ).pack(anchor="w", pady=(3, 12))
-    top = tk.Frame(content, bg=BG)
-    top.pack(fill="x")
-
-    # Weather panel
-    weather_panel = tk.Frame(top, bg=PANEL)
-    weather_panel.pack(
-        side="left",
-        fill="both",
-        expand=True,
-        padx=(0, 12)
-    )
-
-    weather_top = tk.Frame(weather_panel, bg=PANEL)
-    weather_top.pack(
-        fill="x",
-        padx=22,
-        pady=(18, 5)
-    )
-
-    label(
-        weather_top, "OUTSIDE CONDITIONS",
-        10, MUTED, "bold", bg=PANEL
-    ).pack(side="left")
-
-    button(
-        weather_top, "↻ Refresh",
-        refresh_weather
-    ).pack(side="right")
-
-    weather_status = label(
-        weather_panel,
-        "Getting local weather...",
-        9, MUTED, bg=PANEL
-    )
-    weather_status.pack(
-        anchor="w",
-        padx=22,
-        pady=(3, 5)
-    )
-
-    weather_main = tk.Frame(weather_panel, bg=PANEL)
-    weather_main.pack(fill="x", padx=22, pady=3)
-
-    weather_icon = label(
-        weather_main, "☁",
-        43, CYAN, bg=PANEL
-    )
-    weather_icon.pack(side="left", padx=(0, 20))
-
-    weather_temp = label(
-        weather_main, "--°",
-        43, WHITE, "bold", bg=PANEL
-    )
-    weather_temp.pack(side="left")
-
-    weather_description = label(
-        weather_panel,
-        "Waiting for conditions...",
-        13, WHITE, "bold", bg=PANEL
-    )
-    weather_description.pack(
-        anchor="w",
-        padx=22,
-        pady=(0, 3)
-    )
-
-    weather_details = label(
-        weather_panel, "",
-        10, MUTED, bg=PANEL
-    )
-    weather_details.pack(
-        anchor="w",
-        padx=22,
-        pady=(0, 12)
-    )
-
-    label(
-        weather_panel, "NEXT 8 HOURS",
-        9, MUTED, "bold", bg=PANEL
-    ).pack(anchor="w", padx=22, pady=(0, 6))
-
-    hourly_frame = tk.Frame(weather_panel, bg=PANEL)
-    hourly_frame.pack(fill="x", padx=18, pady=(0, 12))
-
-    city_row = tk.Frame(weather_panel, bg=PANEL)
-    city_row.pack(
-        fill="x",
-        padx=22,
-        pady=(0, 16)
-    )
-
-    label(
-        city_row, "Location:",
-        9, MUTED, bg=PANEL
-    ).pack(side="left")
-
-    weather_city_entry = tk.Entry(
-        city_row,
-        font=("Segoe UI", 10),
-        bg=PANEL2,
-        fg=WHITE,
-        insertbackground=WHITE,
-        relief="flat",
-        width=18
-    )
-    weather_city_entry.insert(0, WEATHER_CITY)
-    weather_city_entry.pack(
-        side="left",
-        padx=8,
-        ipady=5
-    )
-
-    button(
-        city_row, "Set",
-        refresh_weather,
-        accent=True
-    ).pack(side="left")
-
-    # Forecast
-    forecast_panel = tk.Frame(top, bg=PANEL)
-    forecast_panel.pack(
-        side="left",
-        fill="both",
-        expand=True
-    )
-
-    label(
-        forecast_panel, "5-DAY FORECAST",
-        10, MUTED, "bold", bg=PANEL
-    ).pack(
-        anchor="w",
-        padx=20,
-        pady=(20, 10)
-    )
-
-    forecast_frame = tk.Frame(
-        forecast_panel,
-        bg=PANEL
-    )
-    forecast_frame.pack(
-        fill="both",
-        expand=True,
-        padx=12,
-        pady=(0, 12)
-    )
+    # Weather details live on their own WEATHER screen.
+    weather_card = tk.Frame(content, bg=PANEL)
+    weather_card.pack(fill="x", pady=(0, 8))
+    label(weather_card, "WEATHER CENTER", 10, MUTED, "bold", bg=PANEL).pack(
+        anchor="w", padx=22, pady=(18, 5))
+    label(weather_card, "Conditions, forecasts & precipitation radar",
+          17, WHITE, "bold", bg=PANEL).pack(anchor="w", padx=22, pady=(0, 4))
+    label(weather_card, "Open the dedicated weather screen to view local conditions "
+          "and the live precipitation map.", 10, MUTED, bg=PANEL).pack(
+              anchor="w", padx=22, pady=(0, 12))
+    button(weather_card, "☂  Open Weather", lambda: nav_to("WEATHER"),
+           accent=True).pack(anchor="w", padx=22, pady=(0, 18))
 
     # Lower section
     lower = tk.Frame(content, bg=BG)
@@ -1310,7 +1579,24 @@ def draw_home():
         mini_canvas.after(130, animate_home)
 
     animate_home()
-    refresh_weather()
+
+
+# ============================================================
+# WEATHER PAGE
+# Weather.py owns the separate conditions and precipitation tabs.
+# ============================================================
+
+_weather_screen = None
+
+
+def draw_weather():
+    global _weather_screen
+    clear_content()
+    palette = lambda: {
+        "bg": BG, "panel": PANEL, "panel2": PANEL2,
+        "white": WHITE, "muted": MUTED, "accent": CYAN
+    }
+    _weather_screen = WeatherScreen(content, root, palette, WEATHER_CITY)
 
 
 # ============================================================
